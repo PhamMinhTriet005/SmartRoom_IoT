@@ -1,0 +1,9 @@
+CSV records (after filtering/dedup): 1673
+Valid supervised windows: 139
+Train windows: 84
+Test windows: 35
+Horizon: 5 minutes; 6 historical observations at 1-minute resolution.
+Evaluation: chronological last 25% of each long segment, 10-minute purge before holdout.
+WARNING: only a few sessions; metrics are preliminary, not reliable generalization proof.
+temperature (C): MLP MAE=0.3230, RMSE=0.4380; Persistence MAE=0.1453, RMSE=0.1692
+humidity (%): MLP MAE=2.4582, RMSE=2.7413; Persistence MAE=1.2911, RMSE=1.5111

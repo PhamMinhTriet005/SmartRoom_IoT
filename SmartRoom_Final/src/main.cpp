@@ -1,0 +1,514 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <DHT20.h>
+#include <LiquidCrystal_I2C.h>
+#include <WiFi.h>
+#include <ArduinoOTA.h>
+#include <WiFiClient.h>
+#include <WebServer.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <math.h>
+#include <string.h>
+#include "model_t04.h"
+
+// Use the same physical pinout and libraries as the previously working project.
+constexpr uint8_t I2C_SDA = 11, I2C_SCL = 12, FAN_PIN = 6, LCD_ADDRESS = 0x21;
+// PWM validated on the OhStem mini-fan module at GPIO 6.
+constexpr uint32_t FAN_PWM_HZ = 1000;
+constexpr uint8_t FAN_PWM_BITS = 8;
+constexpr uint8_t FAN_MIN_RUNNING_PERCENT = 40;
+constexpr float FAN_TEMP_HYSTERESIS = 0.25f;
+constexpr uint32_t SENSOR_INTERVAL_MS = 2500;
+constexpr uint32_t TELEMETRY_INTERVAL_MS = 5000;
+constexpr uint32_t WIFI_RETRY_MS = 10000, MQTT_RETRY_MS = 5000;
+constexpr uint32_t ML_MINUTE_MS = 60000;
+
+const char* AP_SSID = "SmartRoom-YoloUNO";
+const char* AP_PASSWORD = "smartroom123";
+// Enter your own credentials locally. Never publish them in screenshots/repositories.
+const char* WIFI_SSID = "Cafe";
+const char* WIFI_PASSWORD = "hieu2005";
+const char* MQTT_TOKEN = "hieule27";
+// Set a unique password locally and use the same password in PlatformIO OTA upload_flags.
+const char* OTA_PASSWORD = "smartroom123";
+const char* OTA_HOSTNAME = "smartroom-yolouno";
+const char* FIRMWARE_VERSION = "T14-OTA-PWM-v4";
+constexpr uint16_t OTA_PORT = 3232;
+const char* MQTT_HOST = "app.coreiot.io";
+// T08: Gateway is the sole CoreIOT telemetry/RPC path in this firmware.
+// The device still supports local Web Server, TinyML and ArduinoOTA.
+constexpr bool DIRECT_COREIOT_ENABLED = false;
+constexpr uint16_t MQTT_PORT = 1883;
+const char* TELEMETRY_TOPIC = "v1/devices/me/telemetry";
+const char* RPC_REQUEST_TOPIC = "v1/devices/me/rpc/request/+";
+const char* RPC_REQUEST_PREFIX = "v1/devices/me/rpc/request/";
+const char* RPC_RESPONSE_PREFIX = "v1/devices/me/rpc/response/";
+
+DHT20 dht20;
+LiquidCrystal_I2C lcd(LCD_ADDRESS, 16, 2);
+WebServer server(80);
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+
+float temperature = NAN, humidity = NAN;
+bool sensorOK = false, fanOn = false, autoMode = true;
+uint8_t fanSpeed = 0;
+uint8_t manualFanSpeed = 60; // Remember the user's preferred manual speed.
+uint8_t autoFanStep = 0;
+bool otaStarted = false;
+bool otaPasswordWarningPrinted = false;
+uint32_t lastReadMs = 0, lastTelemetryMs = 0;
+uint32_t lastWiFiRetryMs = 0, lastMQTTRetryMs = 0;
+char previousLCD[2][17] = {{0},{0}};
+
+// TinyML: average sensor measurements in each 60-second bucket. Six buckets
+// give the exact 12 feature order used during training: [T,H] oldest->newest.
+float mlSamples[12] = {0};
+uint8_t mlCount = 0;
+float mlTempSum = 0, mlHumSum = 0;
+uint16_t mlValidReads = 0;
+uint32_t mlBucketStartMs = 0;
+float predTemperature = NAN, predHumidity = NAN;
+bool predictionOK = false;
+
+void updateLCD();
+void sendTelemetry();
+
+const char INDEX_HTML[] PROGMEM = R"HTML(
+<!doctype html><html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart Room | YoloUNO TinyML</title>
+<style>
+*{box-sizing:border-box}body{font-family:system-ui,Arial,sans-serif;background:#f3f6fb;color:#172334;margin:0}
+main{max-width:720px;margin:28px auto;padding:16px}h1,.sub{text-align:center}.sub,.label{color:#64748b}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.card{background:white;padding:20px;border-radius:14px;box-shadow:0 3px 12px #00000012;margin-bottom:14px}
+.label{font-size:14px}.value{font-size:30px;font-weight:750;margin-top:7px}.center{text-align:center}
+.state{font-size:26px;font-weight:700;margin:10px}.on{color:#15803d}.off{color:#64748b}
+button{border:0;color:white;background:#2563eb;border-radius:9px;padding:12px 18px;margin:5px;cursor:pointer;font-size:15px}
+.secondary{background:#475569}.turnon{background:#15803d}.turnoff{background:#dc2626}button:disabled{opacity:.4;cursor:not-allowed}
+#message{font-size:13px;text-align:center;color:#64748b}@media(max-width:430px){.grid{grid-template-columns:1fr}}
+</style></head><body><main>
+<h1>Smart Room</h1><p class="sub">YoloUNO ESP32-S3 | DHT20 | LCD | Fan | TinyML</p>
+<section class="grid"><div class="card"><div class="label">Temperature</div><div id="temp" class="value">-- °C</div></div>
+<div class="card"><div class="label">Humidity</div><div id="hum" class="value">-- %</div></div></section>
+<section class="grid"><div class="card"><div class="label">AI forecast T +5 min</div><div id="pt" class="value">Waiting...</div></div>
+<div class="card"><div class="label">AI forecast H +5 min</div><div id="ph" class="value">Waiting...</div></div></section>
+<section class="card center"><div class="label">Fan</div><div id="fan" class="state off">OFF</div>
+<p>Mode: <strong id="mode">AUTO</strong></p>
+<button onclick="setMode('auto')">AUTO</button><button class="secondary" onclick="setMode('manual')">MANUAL</button><div>
+<button id="btnOn" class="turnon" onclick="setFan('on')" disabled>Turn ON</button>
+<button id="btnOff" class="turnoff" onclick="setFan('off')" disabled>Turn OFF</button></div>
+<div style="margin:14px auto;max-width:400px"><label for="fanSpeed">PWM speed: <strong id="fanSpeedValue">0%</strong></label>
+<input id="fanSpeed" type="range" min="0" max="100" step="10" value="0" style="width:100%" disabled
+ oninput="document.getElementById('fanSpeedValue').textContent=this.value+'%'"
+ onchange="setSpeed(this.value)"></div>
+<p class="label">AUTO: &lt;28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.</p></section>
+<section class="card center">Sensor: <strong id="sensor">Checking...</strong></section><p id="message">Connecting...</p>
+<script>
+let commandBusy=false,polling=false,revision=0;
+function renderStatus(d){
+document.getElementById('temp').textContent=d.temperature===null?'-- °C':d.temperature.toFixed(2)+' °C';
+document.getElementById('hum').textContent=d.humidity===null?'-- %':d.humidity.toFixed(2)+' %';
+document.getElementById('pt').textContent=d.pred_temperature_5m===null?'Waiting...':d.pred_temperature_5m.toFixed(2)+' °C';
+document.getElementById('ph').textContent=d.pred_humidity_5m===null?'Waiting...':d.pred_humidity_5m.toFixed(2)+' %';
+const f=document.getElementById('fan');f.textContent=d.fan?'ON':'OFF';f.className='state '+(d.fan?'on':'off');
+const slider=document.getElementById('fanSpeed');slider.value=d.fan_speed;slider.disabled=d.mode!=='manual'||commandBusy;
+document.getElementById('fanSpeedValue').textContent=d.fan_speed+'%';
+document.getElementById('mode').textContent=d.mode.toUpperCase();document.getElementById('sensor').textContent=d.sensor_ok?'Connected':'Read error';
+document.getElementById('btnOn').disabled=d.mode!=='manual'||commandBusy;
+document.getElementById('btnOff').disabled=d.mode!=='manual'||commandBusy;
+document.getElementById('message').textContent='Connected to YoloUNO';}
+async function refresh(){if(commandBusy||polling)return;polling=true;const rev=revision;try{
+const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);
+const d=await r.json();if(!commandBusy&&rev===revision)renderStatus(d);
+}catch(e){if(!commandBusy)document.getElementById('message').textContent='Connection failed: '+e.message;}finally{polling=false;}}
+async function command(path){if(commandBusy)return;commandBusy=true;revision++;document.getElementById('message').textContent='Sending command...';try{
+const r=await fetch(path,{method:'POST',cache:'no-store'});if(!r.ok)throw Error(await r.text());const d=await r.json();commandBusy=false;renderStatus(d);
+}catch(e){commandBusy=false;document.getElementById('message').textContent='Command failed: '+e.message;refresh();}}
+function setMode(v){command('/api/mode?value='+v)}function setFan(v){command('/api/fan?state='+v)}
+function setSpeed(v){command('/api/fan-speed?value='+encodeURIComponent(v))}
+refresh();setInterval(refresh,2000);
+</script></main></body></html>
+)HTML";
+
+void setFanSpeed(uint8_t requested, bool rememberManual = false) {
+  // This module reliably rotates from 40% PWM; avoid a stalled energized motor.
+  uint8_t applied = requested == 0 ? 0 : max((int)FAN_MIN_RUNNING_PERCENT, (int)requested);
+  if (rememberManual && applied > 0) manualFanSpeed = applied;
+  if (fanSpeed == applied) return;
+  fanSpeed = applied;
+  fanOn = fanSpeed > 0;
+  ledcWrite(FAN_PIN, (uint32_t)fanSpeed * 255 / 100);
+  Serial.printf("Fan PWM: %u%% (%u/255)\n", fanSpeed, (unsigned)((uint32_t)fanSpeed * 255 / 100));
+}
+
+void setFan(bool on) {
+  setFanSpeed(on ? manualFanSpeed : 0, false);
+}
+
+void applyAutoFan() {
+  if (!autoMode) return;
+  if (!sensorOK) { setFanSpeed(0); return; }
+  const float boundaries[] = {28.0f, 30.0f, 32.0f, 35.0f};
+  const uint8_t steps[] = {0, 40, 60, 80, 100};
+  // Adjacent-step hysteresis avoids chattering near a threshold.
+  while (autoFanStep < 4 && temperature >= boundaries[autoFanStep] + FAN_TEMP_HYSTERESIS) autoFanStep++;
+  while (autoFanStep > 0 && temperature < boundaries[autoFanStep - 1] - FAN_TEMP_HYSTERESIS) autoFanStep--;
+  setFanSpeed(steps[autoFanStep]);
+}
+
+void lcdLine(uint8_t row, const char* value) {
+  if (row >= 2) return;
+  char padded[17];
+  snprintf(padded, sizeof(padded), "%-16.16s", value);
+  if (strcmp(previousLCD[row], padded) == 0) return;
+  lcd.setCursor(0, row);
+  lcd.print(padded);
+  strcpy(previousLCD[row], padded);
+}
+
+void updateLCD() {
+  char a[32], b[32];
+  if (sensorOK) snprintf(a, sizeof(a), "T:%.1fC H:%.0f%%", temperature, humidity);
+  else snprintf(a, sizeof(a), "DHT20: READ ERR");
+  snprintf(b, sizeof(b), "FAN:%3u%% %s", fanSpeed, autoMode?"AUTO":"MANUAL");
+  lcdLine(0, a);
+  lcdLine(1, b);
+}
+
+// Runs every completed minute, independently of MQTT/Wi-Fi.
+void finishMlMinute() {
+  if (mlValidReads == 0) {
+    // Missing a whole minute means time series is discontinuous.
+    mlCount = 0;
+    predictionOK = false;
+    predTemperature = predHumidity = NAN;
+    Serial.println("TinyML: missing minute, resetting history");
+  } else {
+    float minuteT = mlTempSum / mlValidReads;
+    float minuteH = mlHumSum / mlValidReads;
+    if (mlCount < 6) {
+      mlSamples[mlCount*2] = minuteT;
+      mlSamples[mlCount*2+1] = minuteH;
+      mlCount++;
+    } else {
+      memmove(mlSamples, mlSamples+2, 10*sizeof(float));
+      mlSamples[10] = minuteT;
+      mlSamples[11] = minuteH;
+    }
+    if (mlCount == 6) {
+      float forecast[2];
+      TinyRoom::predict(mlSamples, forecast); // Real MLP inference on ESP32-S3.
+      predictionOK = isfinite(forecast[0]) && isfinite(forecast[1]);
+      if (predictionOK) {
+        predTemperature = forecast[0];
+        predHumidity = forecast[1];
+        Serial.printf("TinyML +5m: T=%.2f C | H=%.2f %%\n",predTemperature,predHumidity);
+      } else {
+        predTemperature = predHumidity = NAN;
+        Serial.println("TinyML invalid prediction");
+      }
+    } else {
+      Serial.printf("TinyML: collecting history (%u/6 minutes)\n",mlCount);
+    }
+  }
+  mlTempSum = mlHumSum = 0;
+  mlValidReads = 0;
+}
+
+void maintainMlSampling(uint32_t now) {
+  if (now - mlBucketStartMs < ML_MINUTE_MS) return;
+  // A stalled main loop must not generate fake observations for missing minutes.
+  uint32_t elapsed = now - mlBucketStartMs;
+  if (elapsed >= 2*ML_MINUTE_MS) {
+    mlCount = 0;
+    predictionOK = false;
+    predTemperature = predHumidity = NAN;
+    mlTempSum = mlHumSum = 0;
+    mlValidReads = 0;
+    mlBucketStartMs = now;
+    Serial.println("TinyML: sampling stalled; resetting history");
+    return;
+  }
+  finishMlMinute();
+  mlBucketStartMs += ML_MINUTE_MS;
+}
+
+void readSensor() {
+  int result = dht20.read();
+  if (result == DHT20_OK) {
+    float t = dht20.getTemperature(), h = dht20.getHumidity();
+    sensorOK = isfinite(t) && isfinite(h) && h >= 0 && h <= 100;
+    if (sensorOK) {
+      temperature = t;
+      humidity = h;
+      mlTempSum += t;
+      mlHumSum += h;
+      mlValidReads++;
+      Serial.printf("Temperature: %.2f C | Humidity: %.2f %%\n",temperature,humidity);
+    }
+  } else {
+    sensorOK = false;
+    Serial.printf("DHT20 read error: %d\n",result);
+  }
+  applyAutoFan();
+  updateLCD();
+  Serial.printf("Fan: %s | Mode: %s\n",fanOn?"ON":"OFF",autoMode?"AUTO":"MANUAL");
+}
+
+void sendTelemetry() {
+  if (!mqtt.connected() || !sensorOK) return;
+  StaticJsonDocument<384> doc;
+  doc["temperature"] = temperature;
+  doc["humidity"] = humidity;
+  doc["fan"] = fanOn;
+  doc["fan_speed"] = fanSpeed;
+  doc["mode"] = autoMode ? "auto" : "manual";
+  doc["firmware_version"] = FIRMWARE_VERSION;
+  if (predictionOK) {
+    doc["pred_temperature_5m"] = predTemperature;
+    doc["pred_humidity_5m"] = predHumidity;
+  }
+  char payload[384];
+  serializeJson(doc,payload,sizeof(payload));
+  bool sent = mqtt.publish(TELEMETRY_TOPIC,payload);
+  Serial.printf("Telemetry: %s | %s\n",sent?"SENT":"FAILED",payload);
+}
+
+void onMqttMessage(char* topic,byte* payload,unsigned int length) {
+  String t(topic),prefix(RPC_REQUEST_PREFIX);
+  if (!t.startsWith(prefix)) return;
+  String requestId = t.substring(prefix.length());
+  if (requestId.isEmpty()) return;
+  StaticJsonDocument<256> doc;
+  DeserializationError err = deserializeJson(doc,payload,length);
+  String response;
+  bool changed = false;
+  if (err) response = "{\"success\":false,\"error\":\"Invalid JSON\"}";
+  else {
+    const char* method = doc["method"] | "";
+    JsonVariant params = doc["params"];
+    if (strcmp(method,"setFan") == 0) {
+      if (!params.is<bool>()) response="{\"success\":false,\"error\":\"Boolean required\"}";
+      else {
+        autoMode = false;
+        setFan(params.as<bool>());
+        changed = true;
+      }
+    } else if (strcmp(method,"setFanSpeed") == 0) {
+      if (!params.is<int>() || params.as<int>() < 0 || params.as<int>() > 100)
+        response="{\"success\":false,\"error\":\"Integer 0..100 required\"}";
+      else {
+        autoMode = false;
+        setFanSpeed(params.as<uint8_t>(), true);
+        changed = true;
+      }
+    } else if (strcmp(method,"setMode") == 0) {
+      if (!params.is<const char*>()) response="{\"success\":false,\"error\":\"String mode required\"}";
+      else {
+        const char* mode=params.as<const char*>();
+        if (strcmp(mode,"auto") == 0) {autoMode=true;applyAutoFan();changed=true;}
+        else if (strcmp(mode,"manual") == 0) {autoMode=false;changed=true;}
+        else response="{\"success\":false,\"error\":\"Invalid mode\"}";
+      }
+    } else response="{\"success\":false,\"error\":\"Unknown method\"}";
+  }
+  if (changed) {
+    updateLCD();
+    response = String("{\"success\":true,\"fan\":")+(fanOn?"true":"false")+
+               ",\"fan_speed\":"+String(fanSpeed)+
+               ",\"mode\":\""+(autoMode?"auto":"manual")+"\"}";
+  }
+  String replyTopic=String(RPC_RESPONSE_PREFIX)+requestId;
+  mqtt.publish(replyTopic.c_str(),response.c_str());
+  Serial.printf("RPC %s -> %s\n",replyTopic.c_str(),response.c_str());
+  if (changed) sendTelemetry();
+}
+
+void sendStatus() {
+  StaticJsonDocument<384> doc;
+  if (sensorOK) { doc["temperature"]=temperature; doc["humidity"]=humidity; }
+  else { doc["temperature"]=nullptr; doc["humidity"]=nullptr; }
+  if (predictionOK) {
+    doc["pred_temperature_5m"]=predTemperature;
+    doc["pred_humidity_5m"]=predHumidity;
+  } else {
+    doc["pred_temperature_5m"]=nullptr;
+    doc["pred_humidity_5m"]=nullptr;
+  }
+  doc["fan"]=fanOn;
+  doc["fan_speed"]=fanSpeed;
+  doc["mode"]=autoMode?"auto":"manual";
+  doc["sensor_ok"]=sensorOK;
+  doc["firmware_version"]=FIRMWARE_VERSION;
+  String json;
+  serializeJson(doc,json);
+  server.sendHeader("Cache-Control","no-store");
+  server.send(200,"application/json",json);
+}
+
+void handleMode() {
+  String mode=server.arg("value");
+  if (mode=="auto") autoMode=true;
+  else if (mode=="manual") autoMode=false;
+  else {server.send(400,"text/plain","Invalid mode");return;}
+  applyAutoFan();
+  updateLCD();
+  sendStatus();
+  sendTelemetry();
+}
+
+void handleFan() {
+  if (autoMode) {server.send(409,"text/plain","Switch to MANUAL first");return;}
+  String state=server.arg("state");
+  if (state=="on") setFan(true);
+  else if (state=="off") setFan(false);
+  else {server.send(400,"text/plain","Invalid fan state");return;}
+  updateLCD();
+  sendStatus();
+  sendTelemetry();
+}
+
+void handleFanSpeed() {
+  if (autoMode) {server.send(409,"text/plain","Switch to MANUAL first");return;}
+  String value = server.arg("value");
+  if (value.isEmpty() || value.length() > 3) {server.send(400,"text/plain","Integer 0..100 required");return;}
+  for (size_t i = 0; i < value.length(); i++) {
+    if (value[i] < '0' || value[i] > '9') {server.send(400,"text/plain","Integer 0..100 required");return;}
+  }
+  int speed = value.toInt();
+  if (speed > 100) {server.send(400,"text/plain","Integer 0..100 required");return;}
+  setFanSpeed((uint8_t)speed, true);
+  updateLCD();
+  sendStatus();
+  sendTelemetry();
+}
+
+void startWiFi() {
+  WiFi.mode(WIFI_AP_STA);
+  if (WiFi.softAP(AP_SSID,AP_PASSWORD)) {
+    Serial.printf("Local WiFi SSID: %s\n",AP_SSID);
+    Serial.print("Web Server IP: ");
+    Serial.println(WiFi.softAPIP());
+  } else Serial.println("WiFi AP failed!");
+  WiFi.begin(WIFI_SSID,WIFI_PASSWORD);
+  Serial.println("Connecting to Internet WiFi...");
+}
+
+void maintainWiFi() {
+  if (WiFi.status()==WL_CONNECTED) return;
+  uint32_t now=millis();
+  if (now-lastWiFiRetryMs >= WIFI_RETRY_MS) {
+    lastWiFiRetryMs=now;
+    WiFi.reconnect();
+  }
+}
+
+// ArduinoOTA listens only on the Internet/LAN (STA) connection.
+// Do not activate with the example password.
+void maintainOTA() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (!otaStarted) {
+    if (strcmp(OTA_PASSWORD, "CHANGE_ME_OTA_PASSWORD") == 0 || strlen(OTA_PASSWORD) < 8) {
+      if (!otaPasswordWarningPrinted) {
+        Serial.println("[OTA] Disabled: set a unique OTA_PASSWORD (at least 8 characters)");
+        otaPasswordWarningPrinted = true;
+      }
+      return;
+    }
+    ArduinoOTA.setHostname(OTA_HOSTNAME);
+    ArduinoOTA.setPort(OTA_PORT);
+    ArduinoOTA.setPassword(OTA_PASSWORD);
+    ArduinoOTA.onStart([]() {
+      setFan(false); // Leave the fan in a safe known state during firmware upload.
+      Serial.println("[OTA] Upload started; fan OFF");
+    });
+    ArduinoOTA.onEnd([]() { Serial.println("\n[OTA] Upload complete; restarting"); });
+    ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+      if (total == 0) return;
+      static int previousPercent = -10;
+      int percent = (int)((uint64_t)progress * 100 / total);
+      if (percent >= previousPercent + 10 || percent == 100) {
+        Serial.printf("[OTA] %d%%\n", percent);
+        previousPercent = percent;
+      }
+    });
+    ArduinoOTA.onError([](ota_error_t error) {
+      Serial.printf("[OTA] Error %u\n", (unsigned int)error);
+    });
+    ArduinoOTA.begin();
+    otaStarted = true;
+    Serial.printf("[OTA] Ready at %s:%u, hostname=%s\n",
+                  WiFi.localIP().toString().c_str(), OTA_PORT, OTA_HOSTNAME);
+  }
+  ArduinoOTA.handle();
+}
+
+void maintainMQTT() {
+  if (!DIRECT_COREIOT_ENABLED) return;
+  if (WiFi.status()!=WL_CONNECTED) return;
+  if (mqtt.connected()) { mqtt.loop(); return; }
+  uint32_t now=millis();
+  if (lastMQTTRetryMs!=0 && now-lastMQTTRetryMs<MQTT_RETRY_MS) return;
+  lastMQTTRetryMs=now;
+  String clientId="SmartRoom-"+WiFi.macAddress();
+  clientId.replace(":","");
+  if (mqtt.connect(clientId.c_str(),MQTT_TOKEN,"")) {
+    Serial.println("MQTT connected!");
+    Serial.printf("RPC subscription: %s\n",mqtt.subscribe(RPC_REQUEST_TOPIC)?"SUCCESS":"FAILED");
+    sendTelemetry();
+  } else Serial.printf("MQTT failed, state=%d\n",mqtt.state());
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(2000);
+  Serial.printf("=== SMART ROOM: TinyML + CoreIOT + OTA | %s ===\n", FIRMWARE_VERSION);
+  if (!ledcAttach(FAN_PIN, FAN_PWM_HZ, FAN_PWM_BITS)) {
+    Serial.println("ERROR: FAN PWM initialization failed");
+  }
+  ledcWrite(FAN_PIN, 0);
+  setFan(false);
+  Wire.begin(I2C_SDA,I2C_SCL);
+  Wire.setClock(100000);
+  lcd.init(); lcd.backlight();
+  lcdLine(0,"SMART ROOM"); lcdLine(1,"Starting...");
+  Serial.println(dht20.begin()?"DHT20 initialized":"DHT20 init failed");
+  startWiFi();
+  server.on("/",HTTP_GET,[](){server.send_P(200,"text/html",INDEX_HTML);});
+  server.on("/api/status",HTTP_GET,sendStatus);
+  server.on("/api/mode",HTTP_POST,handleMode);
+  server.on("/api/fan",HTTP_POST,handleFan);
+  server.on("/api/fan-speed",HTTP_POST,handleFanSpeed);
+  server.onNotFound([](){server.send(404,"text/plain","Not found");});
+  server.begin();
+  mqtt.setServer(MQTT_HOST,MQTT_PORT);
+  mqtt.setCallback(onMqttMessage);
+  mqtt.setBufferSize(512);
+  mqtt.setSocketTimeout(2);
+  mqtt.setKeepAlive(30);
+  mlBucketStartMs=millis();
+  readSensor();
+  lastReadMs=millis();
+  lastTelemetryMs=millis();
+  Serial.println("System ready. TinyML needs 6 full minutes of data.");
+}
+
+void loop() {
+  server.handleClient();
+  maintainOTA();
+  uint32_t now=millis();
+  maintainMlSampling(now); // Close the minute BEFORE the next sensor read.
+  if (now-lastReadMs>=SENSOR_INTERVAL_MS) {
+    lastReadMs=now;
+    readSensor();
+  }
+  maintainWiFi();
+  maintainMQTT();
+  if (now-lastTelemetryMs>=TELEMETRY_INTERVAL_MS) {
+    lastTelemetryMs=now;
+    sendTelemetry();
+  }
+  delay(2);
+}
