@@ -4,7 +4,7 @@
 
 Internet of Things course project — a smart room monitoring and control system using YoloUNO (ESP32-S3) to measure temperature and humidity, forecast +5 minute conditions on-device with TinyML, and regulate a PWM fan. It supports an embedded on-device Web UI, a Windows Local Gateway, CoreIOT Cloud integration, and **dual-option OTA firmware updates** (Option A: Local Wi-Fi `espota`; Option B: CoreIOT Platform HTTP OTA).
 
-> **Delivery scope:** T04, T07, T08, T10, T11, T12, T13, T14 (total **8.5 maximum element points per rubric**; final grade is determined by the instructor). **T05, T06, and T15 are not implemented.**
+> **Implemented Scope:** T04 (On-device TinyML), T07 (On-device Web Server), T08 (Local IoT Gateway), T10 (Gateway Monitoring UI), T11 (CoreIOT Dashboard & RPC), T12 (CoreIOT RuleChain), T13 (Alert Notifications), and T14 (Dual-Option OTA: Local Wi-Fi `espota` + CoreIOT HTTP OTA).
 
 ---
 
@@ -212,129 +212,85 @@ Open `http://127.0.0.1:8000` and verify `YoloUNO: ONLINE` and `CoreIOT: CONNECTE
 
 ## 8. Technology Elements
 
-| Code     | Requirement                        | Points | Primary Evidence                                                                 |
-| -------- | ---------------------------------- | -----: | -------------------------------------------------------------------------------- |
-| **T04**  | On-device TinyML inference         |    1.0 | Serial `TinyML +5m`, `/api/status` `pred_*` fields, `train_t04.py --csv`         |
-| **T07**  | On-device Web Server               |    1.0 | Embedded YoloUNO Web UI, `/api/status`, MANUAL PWM control                       |
-| **T08**  | Local IoT Gateway                  |    1.0 | Gateway terminal `ONLINE`/`CONNECTED`, MQTT publish, RPC forwarded               |
-| **T10**  | Gateway Monitoring UI              |    1.0 | Dashboard at `127.0.0.1:8000`, PWM controls, and Gateway Events log              |
-| **T11**  | CoreIOT Dashboard / remote control |    1.0 | Device Profile/Template, time-series dashboard, fan control widgets              |
-| **T12**  | CoreIOT RuleChain                  |    1.0 | RuleChain graph (`>30` / `<=29`), Root/Device Profile binding, Alarm states      |
-| **T13**  | Alert Notifications                |    0.5 | Notification Rule & Inbox alerts (`High Temperature - Smart Room`)               |
-| **T14**  | OTA Firmware Update                |    2.0 | **Option A:** `esp32s3_ota` (`v4 -> v5`) · **Option B:** CoreIOT OTA (`UPDATED`) |
-| **Total**| **8 elements**                     | **8.5**| Maximum rubric weight; official grade determined by the instructor               |
+| Code    | Feature                            | Implementation Summary                                                                       |
+| ------- | ---------------------------------- | -------------------------------------------------------------------------------------------- |
+| **T04** | On-device TinyML Inference         | MLP `(16, 8)` in `include/model_t04.h` trained via `train_t04.py --csv`; +5m T/H forecast    |
+| **T07** | On-device Web Server               | Embedded HTTP server on YoloUNO (`/` Web UI, `/api/status`, `/api/mode`, `/api/fan*`)        |
+| **T08** | Local IoT Gateway                  | Python/FastAPI service polling LAN `/api/status` and bridging MQTT telemetry/RPC to CoreIOT  |
+| **T10** | Gateway Monitoring UI              | Dashboard at `http://127.0.0.1:8000` with live telemetry, PWM controls, and event history    |
+| **T11** | CoreIOT Dashboard & Remote Control | CoreIOT device telemetry charts and remote fan RPC controls (`setFan`, `setMode`, `setFanSpeed`) |
+| **T12** | CoreIOT RuleChain                  | `SmartRoom_Temperature_RuleChain` alarm threshold hysteresis (`>30°C` active, `<=29°C` clear) |
+| **T13** | Alert Notifications                | CoreIOT Notification Rule & Inbox alerts (`High Temperature - Smart Room`)                   |
+| **T14** | Dual-Option OTA Firmware Update    | **Option A:** `esp32s3_ota` (`espota` :3232) · **Option B:** `esp32s3_coreiot_ota` (HTTP API) |
 
 ---
 
-## 9. Teammate Hardware-Testing & Evidence Capture Guide
+## 9. OTA Firmware Update Workflows (T14)
 
-> Follow these steps on the machine connected to the physical **YoloUNO ESP32-S3 + DHT20 + LCD + Fan** hardware to validate both OTA options and collect all remaining submission evidence.
+### 9.1. Option A — Local Wi-Fi OTA (`espota`)
 
-### 9.1. Shared Preparation
-1. Pull the latest changes from `main`: `git pull origin main`.
-2. Create `include/secrets.h` (from `include/secrets.example.h`) with your real Wi-Fi credentials, CoreIOT Device Access Token, and OTA password.
-3. Create `platformio_override.ini` (from `platformio_override.ini.example`, saved as UTF-8 without BOM) and `gateway/.env` (from `gateway/.env.example`).
+1. Ensure `include/secrets.h` has valid `SECRET_WIFI_SSID`, `SECRET_WIFI_PASSWORD`, and `SECRET_OTA_PASSWORD` (at least 8 characters).
+2. Flash initial OTA-capable firmware over USB:
+   ```powershell
+   pio run -e esp32s3 -t upload
+   pio device monitor -b 115200
+   ```
+   Wait for Serial Monitor to print `[OTA] Ready at <YOLOUNO_STA_IP>:3232, hostname=smartroom-yolouno`.
+3. Create `platformio_override.ini` from `platformio_override.ini.example` (saved as UTF-8 without BOM), set `upload_port = <YOLOUNO_STA_IP>`, `--auth=<SECRET_OTA_PASSWORD>`, and optionally bump `firmware_version`:
+   ```ini
+   [common]
+   firmware_version = T14-OTA-PWM-v5
+
+   [env:esp32s3_ota]
+   upload_port = 192.168.1.100
+   upload_flags =
+       --port=3232
+       --auth=YOUR_LOCAL_OTA_PASSWORD
+   ```
+4. Upload over Wi-Fi (with PC and YoloUNO on the same LAN):
+   ```powershell
+   pio run -e esp32s3_ota -t upload
+   ```
+5. After reboot, verify `http://<YOLOUNO_STA_IP>/api/status` reports the new `firmware_version` and `"sensor_ok": true`.
 
 ---
 
-### 9.2. Test Option B — CoreIOT Platform OTA (`esp32s3_coreiot_ota`) End-to-End
+### 9.2. Option B — CoreIOT Platform HTTP OTA (`esp32s3_coreiot_ota`)
 
-1. **Flash baseline `T14-OTA-PWM-v4` via USB (first time):**
-   - Confirm `platformio.ini` (and `platformio_override.ini`) uses `firmware_version = T14-OTA-PWM-v4`.
-   - Upload over USB and open Serial Monitor:
+1. **Flash baseline firmware via USB (`T14-OTA-PWM-v4`):**
+   - Ensure `include/secrets.h` has your real `SECRET_MQTT_TOKEN` (CoreIOT Device Access Token).
+   - Flash with the CoreIOT OTA environment:
      ```powershell
      pio run -e esp32s3_coreiot_ota -t upload
      pio device monitor -b 115200
      ```
-   - Verify Serial output prints:
-     - `=== SMART ROOM: TinyML + CoreIOT + OTA | T14-OTA-PWM-v4 (SmartRoom-YoloUNO) ===`
-     - `[CoreIOT OTA] Enabled (HTTP API: http://app.coreiot.io, poll=30s, fw=SmartRoom-YoloUNO/T14-OTA-PWM-v4)`
-     - `[CoreIOT OTA] Telemetry (BOOT) HTTP 200`
-   - In CoreIOT -> Device `SmartRoom_YoloUNO` -> **Latest telemetry**, verify `current_fw_title = SmartRoom-YoloUNO` and `current_fw_version = T14-OTA-PWM-v4`.
-   - Keep Windows Gateway (`gateway.py`) running to confirm it stays `CoreIOT: CONNECTED` with zero MQTT token collision.
+   - Serial Monitor logs `[CoreIOT OTA] Enabled (HTTP API: http://app.coreiot.io, poll=30s, fw=SmartRoom-YoloUNO/T14-OTA-PWM-v4)` and `[CoreIOT OTA] Telemetry (BOOT) HTTP 200`.
+   - Windows Gateway (`gateway.py`) can stay running concurrently with zero MQTT client-ID/token collisions.
 
 2. **Build the updated `.bin` (`T14-OTA-PWM-v5`):**
-   - Uncomment the `[common]` override in `platformio_override.ini`:
+   - Bump `firmware_version` in `platformio_override.ini`:
      ```ini
      [common]
      firmware_version = T14-OTA-PWM-v5
      ```
-   - Build only (do **not** USB upload):
+   - Build only (do **not** upload over USB):
      ```powershell
      pio run -e esp32s3_coreiot_ota
      ```
-   - Locate the binary at `.pio\build\esp32s3_coreiot_ota\firmware.bin`.
+   - Output binary: `.pio\build\esp32s3_coreiot_ota\firmware.bin`.
 
-3. **Upload package to CoreIOT & assign to device:**
+3. **Upload & assign in CoreIOT:**
    - Open CoreIOT -> **OTA updates** -> **+** (**Add firmware package**):
      - **Title:** `SmartRoom-YoloUNO` (must match `FIRMWARE_TITLE`)
      - **Version:** `T14-OTA-PWM-v5`
      - **Device profile:** select your device's profile
-     - **Checksum algorithm:** `SHA256` (CoreIOT auto-calculates if left blank, or verify generated digest)
+     - **Checksum algorithm:** `SHA256` (or `MD5` / `SHA512` / `CRC32`)
      - **File:** select `.pio\build\esp32s3_coreiot_ota\firmware.bin` -> **Add**.
-   - Open **Devices** -> `SmartRoom_YoloUNO` -> **Details / Edit** -> set **Assigned firmware** to `SmartRoom-YoloUNO (T14-OTA-PWM-v5)` -> **Save**.
+   - Open **Devices** -> select your YoloUNO device -> assign the `SmartRoom-YoloUNO (T14-OTA-PWM-v5)` firmware package -> **Save**.
 
-4. **Observe & Capture Option B Evidence:**
-   - Within ~30 seconds, Serial prints:
-     - `[CoreIOT OTA] Update detected: title=SmartRoom-YoloUNO, version=T14-OTA-PWM-v5`
-     - `[CoreIOT OTA] Fan OFF for update -> T14-OTA-PWM-v5`
-     - `[CoreIOT OTA] Telemetry (DOWNLOADING) HTTP 200`
-     - `[CoreIOT OTA] Download 10% ... 100%`
-     - `[CoreIOT OTA] Telemetry (DOWNLOADED) HTTP 200`
-     - `[CoreIOT OTA] Telemetry (VERIFIED) HTTP 200`
-     - `[CoreIOT OTA] Telemetry (UPDATING) HTTP 200`
-     - Reboot -> `[CoreIOT OTA] Post-reboot UPDATED confirmed (SmartRoom-YoloUNO/T14-OTA-PWM-v5)`
-   - Open `http://<YOLOUNO_STA_IP>/api/status` and CoreIOT -> **OTA updates / Latest telemetry**:
-     - Verify `"firmware_version": "T14-OTA-PWM-v5"`, `"ota_state": "UPDATED"`, and `"sensor_ok": true`.
-     - Capture screenshots of CoreIOT (`fw_state = UPDATED`, `current_fw_version = T14-OTA-PWM-v5`), `/api/status`, and the Gateway UI still showing `CoreIOT: CONNECTED`.
-
----
-
-### 9.3. Re-test Option A (`espota`) with Version Bump (`v4 -> v5`) — 3 Required Screenshots
-
-To clearly prove a **before/after firmware version change** for Option A:
-
-1. **Reset device to baseline `T14-OTA-PWM-v4`:**
-   - Temporarily comment out `firmware_version = T14-OTA-PWM-v5` in `platformio_override.ini` and flash via USB: `pio run -e esp32s3 -t upload`.
-   - Check Serial for `[OTA] Ready at <IP>:3232, hostname=smartroom-yolouno` and set `upload_port = <IP>` in `platformio_override.ini`.
-2. **Screenshot 1 — Before OTA:**
-   - Open `http://<IP>/api/status` (and Web UI `http://<IP>/` or Gateway UI `http://127.0.0.1:8000`) and capture `"firmware_version": "T14-OTA-PWM-v4"`.
-3. **Upload via Wi-Fi OTA (`v4 -> v5`):**
-   - Uncomment in `platformio_override.ini`:
-     ```ini
-     [common]
-     firmware_version = T14-OTA-PWM-v5
-     ```
-   - Run Wi-Fi upload (with standalone USB power):
-     ```powershell
-     pio run -e esp32s3_ota -t upload
-     ```
-4. **Screenshot 2 — During / Success OTA:**
-   - Capture the PlatformIO terminal showing `Uploading: 100%`, `Result attempt 1: 'OK'`, and `esp32s3_ota SUCCESS`.
-5. **Screenshot 3 — After OTA:**
-   - Wait ~5 seconds for reboot, refresh `http://<IP>/api/status` (and Web UI / Gateway UI), and capture `"firmware_version": "T14-OTA-PWM-v5"` with `"sensor_ok": true`.
-
----
-
-### 9.4. Remaining Missing Evidence Checklist
-
-- [ ] **T11 — CoreIOT Device Profile / Template:** Screenshot CoreIOT **Profiles -> Device profiles** showing the `SmartRoom_YoloUNO` profile configuration / default RuleChain or Dashboard template.
-- [ ] **T12 — RuleChain Binding:** Screenshot the **Root Rule Chain** (or **Device Profile**) showing the **Rule Chain** node routing telemetry into `SmartRoom_Temperature_RuleChain`.
-- [ ] **T08 — Gateway Terminal Log:** Screenshot the PowerShell window running `gateway.py` showing `CoreIOT connected; subscribed to RPC`, `YoloUNO online`, and `RPC ... forwarded to YoloUNO` (**mask any private token/IP if needed**).
-- [ ] **T08.mp4 — Remove Background Audio:** Mute or re-record `T08.mp4` before submission:
-  ```powershell
-  ffmpeg -i T08.mp4 -c copy -an T08_muted.mp4
-  ```
-- [ ] **T14 — Dual OTA Screenshots:**
-  - Option A: all **3 screenshots** (`v4` Before -> `espota SUCCESS` -> `v5` After).
-  - Option B: CoreIOT OTA (`fw_state = UPDATED`, `current_fw_version = T14-OTA-PWM-v5`) + `/api/status`.
-- [ ] **End-to-End Demo Video (5–10 minutes):** Record one continuous walkthrough covering:
-  1. Hardware overview (YoloUNO, DHT20, LCD 16x2, PWM fan on D4–D3).
-  2. **T04:** Serial / API showing `TinyML +5m` (`pred_temperature_5m`, `pred_humidity_5m`).
-  3. **T07:** On-device Web UI (`MANUAL` mode + PWM slider changing physical fan speed & LCD).
-  4. **T08 & T10:** `gateway.py` terminal + Gateway UI (`127.0.0.1:8000` `ONLINE` + `CONNECTED`, controls & Gateway Events).
-  5. **T11, T12, T13:** CoreIOT Dashboard (telemetry + fan RPC), RuleChain (`>30` / `<=29` alarm trigger/clear), Notification Center Inbox (`High Temperature - Smart Room`).
-  6. **T14:** Live OTA update (`espota` or CoreIOT Platform OTA) from `v4` to `v5` and `/api/status` verification after reboot.
+4. **Verify rollout:**
+   - Within ~30 seconds, YoloUNO polls shared attributes, turns the fan OFF safely, downloads and verifies the firmware checksum, reports `DOWNLOADING -> DOWNLOADED -> VERIFIED -> UPDATING` over HTTP telemetry, reboots, and reports `UPDATED`.
+   - Confirm `http://<YOLOUNO_STA_IP>/api/status` shows `"firmware_version": "T14-OTA-PWM-v5"`, `"ota_state": "UPDATED"`, and `"sensor_ok": true`.
 
 ---
 

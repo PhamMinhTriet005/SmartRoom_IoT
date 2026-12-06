@@ -55,7 +55,7 @@
 #define COREIOT_OTA_POLL_MS 30000
 #endif
 
-// Use the same physical pinout and libraries as the previously working project.
+// Hardware pinout for YoloUNO ESP32-S3 (I2C: DHT20 @ 0x38, LCD 16x2 @ 0x21; Fan PWM on GPIO 6).
 constexpr uint8_t I2C_SDA = 11, I2C_SCL = 12, FAN_PIN = 6, LCD_ADDRESS = 0x21;
 // PWM validated on the OhStem mini-fan module at GPIO 6.
 constexpr uint32_t FAN_PWM_HZ = 1000;
@@ -78,8 +78,8 @@ const char* OTA_PASSWORD = SECRET_OTA_PASSWORD;
 const char* OTA_HOSTNAME = "smartroom-yolouno";
 constexpr uint16_t OTA_PORT = 3232;
 const char* MQTT_HOST = SECRET_COREIOT_HOST;
-// T08: Gateway is the sole CoreIOT telemetry/RPC path in this firmware.
-// The device still supports local Web Server, TinyML and ArduinoOTA.
+// T08: Windows Gateway handles CoreIOT MQTT telemetry/RPC so only one MQTT client uses the device token.
+// The firmware provides on-device TinyML, Web Server, ArduinoOTA, and optional CoreIOT HTTP OTA.
 constexpr bool DIRECT_COREIOT_ENABLED = false;
 constexpr uint16_t MQTT_PORT = 1883;
 const char* TELEMETRY_TOPIC = "v1/devices/me/telemetry";

@@ -4,7 +4,7 @@
 
 Đồ án môn Internet of Things — hệ thống phòng thông minh giám sát nhiệt độ, độ ẩm, dự báo +5 phút bằng TinyML ngay trên vi điều khiển và điều khiển tốc độ quạt PWM. Hệ thống hỗ trợ Web UI cục bộ trên thiết bị, Local Gateway trên Windows, nền tảng CoreIOT và **cập nhật firmware OTA theo cả 2 tùy chọn** (Option A: Local Wi-Fi `espota` và Option B: CoreIOT Platform HTTP OTA).
 
-> **Phạm vi bàn giao:** T04, T07, T08, T10, T11, T12, T13, T14 (tổng **8,5 điểm element tối đa theo bảng đề**; điểm thực tế do giảng viên đánh giá). **Không triển khai T05, T06, T15.**
+> **Phạm vi triển khai:** T04 (TinyML trên thiết bị), T07 (Web Server trên thiết bị), T08 (Local IoT Gateway), T10 (Gateway Monitoring UI), T11 (CoreIOT Dashboard & RPC), T12 (CoreIOT RuleChain), T13 (Alert Notifications) và T14 (OTA 2 tùy chọn: Local Wi-Fi `espota` + CoreIOT HTTP OTA).
 
 ---
 
@@ -212,130 +212,85 @@ Mở `http://127.0.0.1:8000` -> kiểm tra badge `YoloUNO: ONLINE` và `CoreIOT:
 
 ## 8. Technology Elements
 
-| Code     | Yêu cầu                            |    Điểm | Minh chứng chính                                                                 |
-| -------- | ---------------------------------- | ------: | -------------------------------------------------------------------------------- |
-| **T04**  | TinyML suy luận trên thiết bị      |     1.0 | Serial `TinyML +5m`, `/api/status` trả `pred_*`, script `train_t04.py --csv`     |
-| **T07**  | On-device Web Server               |     1.0 | Web UI trực tiếp trên YoloUNO, `/api/status`, điều khiển MANUAL PWM              |
-| **T08**  | Local IoT Gateway                  |     1.0 | Terminal Gateway `ONLINE`/`CONNECTED`, MQTT publish, RPC forwarded               |
-| **T10**  | Gateway Monitoring UI              |     1.0 | Dashboard `127.0.0.1:8000`, điều khiển PWM và danh sách Gateway Events           |
-| **T11**  | CoreIOT Dashboard / remote control |     1.0 | Device Profile/Template, Dashboard timeseries, widget điều khiển quạt            |
-| **T12**  | CoreIOT RuleChain                  |     1.0 | Sơ đồ RuleChain (`>30` / `<=29`), Root/Device Profile binding, Alarm Active/Clear |
-| **T13**  | Alert Notifications                |     0.5 | Notification Rule & Notification Inbox cảnh báo `High Temperature - Smart Room`  |
-| **T14**  | OTA Firmware Update                |     2.0 | **Option A:** `esp32s3_ota` (`v4 -> v5`) · **Option B:** CoreIOT OTA (`UPDATED`) |
-| **Tổng** | **8 elements**                     | **8.5** | Điểm tối đa theo tiêu chí, điểm chính thức do giảng viên đánh giá                |
+| Code    | Tính năng                          | Tóm tắt triển khai                                                                               |
+| ------- | ---------------------------------- | ------------------------------------------------------------------------------------------------ |
+| **T04** | TinyML suy luận trên thiết bị      | Mô hình MLP `(16, 8)` trong `include/model_t04.h` huấn luyện từ `train_t04.py --csv`; dự báo +5m |
+| **T07** | On-device Web Server               | HTTP server nhúng trên YoloUNO (`/` Web UI, `/api/status`, `/api/mode`, `/api/fan*`)             |
+| **T08** | Local IoT Gateway                  | Dịch vụ Python/FastAPI đọc `/api/status` LAN và chuyển tiếp MQTT telemetry/RPC tới CoreIOT       |
+| **T10** | Gateway Monitoring UI              | Giao diện tại `http://127.0.0.1:8000` hiển thị telemetry, điều khiển PWM và lịch sử sự kiện      |
+| **T11** | CoreIOT Dashboard & Remote Control | Biểu đồ telemetry trên CoreIOT và widget điều khiển quạt qua RPC (`setFan`, `setMode`, `setFanSpeed`) |
+| **T12** | CoreIOT RuleChain                  | `SmartRoom_Temperature_RuleChain` cảnh báo theo ngưỡng hysteresis (`>30°C` bật, `<=29°C` tắt)    |
+| **T13** | Alert Notifications                | Notification Rule và Inbox cảnh báo `High Temperature - Smart Room` trên CoreIOT                 |
+| **T14** | OTA Firmware Update (2 tùy chọn)   | **Option A:** `esp32s3_ota` (`espota` :3232) · **Option B:** `esp32s3_coreiot_ota` (HTTP API)    |
 
 ---
 
-## 9. Hướng dẫn cho thành viên giữ board (Hardware Test & Bổ sung minh chứng)
+## 9. Quy trình cập nhật Firmware OTA (T14)
 
-> Phần này dành cho thành viên đang giữ **YoloUNO ESP32-S3 + DHT20 + LCD + Quạt** để test thực tế và quay/chụp các minh chứng còn thiếu trước khi nộp.
+### 9.1. Option A — Local Wi-Fi OTA (`espota`)
 
-### 9.1. Chuẩn bị chung trên máy có board
-1. Pull code mới nhất từ `main`: `git pull origin main`.
-2. Tạo `include/secrets.h` (từ `include/secrets.example.h`) với Wi-Fi thật, CoreIOT Device Token thật và OTA password thật.
-3. Tạo `platformio_override.ini` (từ `platformio_override.ini.example`, lưu UTF-8 không BOM) và `gateway/.env` (từ `gateway/.env.example`).
+1. Đảm bảo `include/secrets.h` đã cấu hình `SECRET_WIFI_SSID`, `SECRET_WIFI_PASSWORD` và `SECRET_OTA_PASSWORD` (tối thiểu 8 ký tự).
+2. Nạp firmware hỗ trợ OTA lần đầu qua USB:
+   ```powershell
+   pio run -e esp32s3 -t upload
+   pio device monitor -b 115200
+   ```
+   Đợi Serial hiển thị `[OTA] Ready at <YOLOUNO_STA_IP>:3232, hostname=smartroom-yolouno`.
+3. Tạo `platformio_override.ini` từ `platformio_override.ini.example` (lưu UTF-8 không BOM), cập nhật `upload_port = <YOLOUNO_STA_IP>`, `--auth=<SECRET_OTA_PASSWORD>` và (tùy chọn) nâng `firmware_version`:
+   ```ini
+   [common]
+   firmware_version = T14-OTA-PWM-v5
+
+   [env:esp32s3_ota]
+   upload_port = 192.168.1.100
+   upload_flags =
+       --port=3232
+       --auth=YOUR_LOCAL_OTA_PASSWORD
+   ```
+4. Nạp qua Wi-Fi khi PC và YoloUNO cùng LAN:
+   ```powershell
+   pio run -e esp32s3_ota -t upload
+   ```
+5. Sau khi thiết bị khởi động lại, kiểm tra `http://<YOLOUNO_STA_IP>/api/status` trả về `firmware_version` mới và `"sensor_ok": true`.
 
 ---
 
-### 9.2. Test Option B — CoreIOT Platform OTA (`esp32s3_coreiot_ota`) End-to-End
+### 9.2. Option B — CoreIOT Platform HTTP OTA (`esp32s3_coreiot_ota`)
 
-1. **Nạp bản nền `T14-OTA-PWM-v4` qua USB (lần đầu):**
-   - Đảm bảo `platformio.ini` (hoặc `platformio_override.ini`) đang để `firmware_version = T14-OTA-PWM-v4`.
-   - Nạp bằng USB:
+1. **Nạp bản nền qua USB (`T14-OTA-PWM-v4`):**
+   - Đảm bảo `include/secrets.h` đã điền `SECRET_MQTT_TOKEN` (CoreIOT Device Access Token).
+   - Nạp bằng môi trường CoreIOT OTA:
      ```powershell
      pio run -e esp32s3_coreiot_ota -t upload
      pio device monitor -b 115200
      ```
-   - Kiểm tra Serial có dòng:
-     - `=== SMART ROOM: TinyML + CoreIOT + OTA | T14-OTA-PWM-v4 (SmartRoom-YoloUNO) ===`
-     - `[CoreIOT OTA] Enabled (HTTP API: http://app.coreiot.io, poll=30s, fw=SmartRoom-YoloUNO/T14-OTA-PWM-v4)`
-     - `[CoreIOT OTA] Telemetry (BOOT) HTTP 200`
-   - Kiểm tra trên CoreIOT -> Device `SmartRoom_YoloUNO` -> **Latest telemetry** đã có `current_fw_title = SmartRoom-YoloUNO` và `current_fw_version = T14-OTA-PWM-v4`.
-   - Chạy Windows Gateway (`gateway.py`) bình thường để xác nhận Gateway giữ `CoreIOT: CONNECTED` song song mà không bị đá kết nối MQTT.
+   - Serial hiển thị `[CoreIOT OTA] Enabled (HTTP API: http://app.coreiot.io, poll=30s, fw=SmartRoom-YoloUNO/T14-OTA-PWM-v4)` và `[CoreIOT OTA] Telemetry (BOOT) HTTP 200`.
+   - Windows Gateway (`gateway.py`) có thể chạy song song mà không xung đột client-ID/token MQTT.
 
 2. **Build file `.bin` phiên bản mới (`T14-OTA-PWM-v5`):**
-   - Bỏ comment 2 dòng `[common]` trong `platformio_override.ini`:
+   - Nâng `firmware_version` trong `platformio_override.ini`:
      ```ini
      [common]
      firmware_version = T14-OTA-PWM-v5
      ```
-   - Chỉ **build** (không flash USB):
+   - Chỉ build (không flash USB):
      ```powershell
      pio run -e esp32s3_coreiot_ota
      ```
-   - File binary nằm tại: `.pio\build\esp32s3_coreiot_ota\firmware.bin`.
+   - File binary nằm tại `.pio\build\esp32s3_coreiot_ota\firmware.bin`.
 
 3. **Upload lên CoreIOT & gán cho thiết bị:**
-   - Mở CoreIOT -> **OTA updates** -> nhấn **+** (**Add firmware package**):
+   - Mở CoreIOT -> **OTA updates** -> **+** (**Add firmware package**):
      - **Title:** `SmartRoom-YoloUNO` (khớp `FIRMWARE_TITLE`)
      - **Version:** `T14-OTA-PWM-v5`
-     - **Device profile:** chọn profile của thiết bị (hoặc mặc định)
-     - **Checksum algorithm:** `SHA256` (CoreIOT tự tính nếu để trống checksum, hoặc kiểm tra giá trị SHA256 tự sinh)
+     - **Device profile:** chọn profile của thiết bị
+     - **Checksum algorithm:** `SHA256` (hoặc `MD5` / `SHA512` / `CRC32`)
      - **File:** chọn `.pio\build\esp32s3_coreiot_ota\firmware.bin` -> **Add**.
-   - Mở **Devices** -> chọn `SmartRoom_YoloUNO` -> tab **Details / Attributes / Edit** -> gán **Assigned firmware** = `SmartRoom-YoloUNO (T14-OTA-PWM-v5)` -> **Save**.
+   - Mở **Devices** -> chọn thiết bị YoloUNO -> gán gói `SmartRoom-YoloUNO (T14-OTA-PWM-v5)` -> **Save**.
 
-4. **Theo dõi & Chụp minh chứng Option B:**
-   - Trong vòng ~30 giây, Serial hiển thị lần lượt:
-     - `[CoreIOT OTA] Update detected: title=SmartRoom-YoloUNO, version=T14-OTA-PWM-v5`
-     - `[CoreIOT OTA] Fan OFF for update -> T14-OTA-PWM-v5`
-     - `[CoreIOT OTA] Telemetry (DOWNLOADING) HTTP 200`
-     - `[CoreIOT OTA] Download 10% ... 100%`
-     - `[CoreIOT OTA] Telemetry (DOWNLOADED) HTTP 200`
-     - `[CoreIOT OTA] Telemetry (VERIFIED) HTTP 200`
-     - `[CoreIOT OTA] Telemetry (UPDATING) HTTP 200`
-     - Thiết bị tự reboot -> `[CoreIOT OTA] Post-reboot UPDATED confirmed (SmartRoom-YoloUNO/T14-OTA-PWM-v5)`
-   - Mở `http://<YOLOUNO_STA_IP>/api/status` và CoreIOT -> **OTA updates / Latest telemetry**:
-     - Xác nhận `"firmware_version": "T14-OTA-PWM-v5"`, `"ota_state": "UPDATED"`, `"sensor_ok": true`.
-     - Chụp ảnh trạng thái trên CoreIOT (`fw_state = UPDATED`, `current_fw_version = T14-OTA-PWM-v5`) và ảnh `/api/status` + Gateway UI vẫn `CoreIOT: CONNECTED`.
-
----
-
-### 9.3. Re-test Option A (`espota`) với version bump (`v4 -> v5`) — Đủ 3 ảnh minh chứng
-
-Để chứng minh **thay đổi version trước và sau OTA** cho Option A:
-
-1. **Đưa thiết bị về bản `T14-OTA-PWM-v4`:**
-   - Tạm comment lại `firmware_version = T14-OTA-PWM-v5` trong `platformio_override.ini` -> nạp USB `pio run -e esp32s3 -t upload`.
-   - Kiểm tra Serial thấy `[OTA] Ready at <IP>:3232, hostname=smartroom-yolouno`.
-   - Cập nhật `upload_port = <IP>` trong `platformio_override.ini`.
-2. **Ảnh 1 — Before OTA:**
-   - Mở `http://<IP>/api/status` (và/hoặc Web UI `http://<IP>/` và Gateway UI `http://127.0.0.1:8000`) -> chụp ảnh rõ `"firmware_version": "T14-OTA-PWM-v4"`.
-3. **Nạp OTA qua Wi-Fi (`v4 -> v5`):**
-   - Bỏ comment trong `platformio_override.ini`:
-     ```ini
-     [common]
-     firmware_version = T14-OTA-PWM-v5
-     ```
-   - Chạy upload qua Wi-Fi (rút cáp dữ liệu hoặc giữ nguồn USB độc lập):
-     ```powershell
-     pio run -e esp32s3_ota -t upload
-     ```
-4. **Ảnh 2 — During / Success OTA:**
-   - Chụp terminal PlatformIO hiển thị `Uploading: 100%`, `Result attempt 1: 'OK'`, `esp32s3_ota SUCCESS`.
-5. **Ảnh 3 — After OTA:**
-   - Đợi YoloUNO khởi động lại (~5 giây), F5 trình duyệt tại `http://<IP>/api/status` (và Web UI / Gateway UI) -> chụp ảnh rõ `"firmware_version": "T14-OTA-PWM-v5"` và `"sensor_ok": true`.
-
----
-
-### 9.4. Checklist các minh chứng còn thiếu cần hoàn thiện
-
-- [ ] **T11 — CoreIOT Device Profile / Template:** Chụp ảnh màn hình CoreIOT **Profiles -> Device profiles** (mở profile của `SmartRoom_YoloUNO` thấy cấu hình Transport/RuleChain mặc định hoặc Dashboard template).
-- [ ] **T12 — RuleChain Binding:** Chụp ảnh màn hình **Root Rule Chain** (hoặc **Device Profile**) thấy node **Rule Chain** trỏ sang `SmartRoom_Temperature_RuleChain` (chứng minh RuleChain thực sự được gắn vào luồng telemetry của thiết bị).
-- [ ] **T08 — Gateway Terminal Log:** Chụp ảnh cửa sổ PowerShell đang chạy `gateway.py` với log `CoreIOT connected; subscribed to RPC`, `YoloUNO online`, và dòng `RPC ... forwarded to YoloUNO` (**che token/IP nhạy cảm nếu cần**).
-- [ ] **T08.mp4 — Xử lý âm thanh nền:** Quay lại `T08.mp4` hoặc xóa track âm thanh bằng `ffmpeg` trước khi nộp:
-  ```powershell
-  ffmpeg -i T08.mp4 -c copy -an T08_muted.mp4
-  ```
-- [ ] **T14 — Dual OTA Screenshots:**
-  - Option A: đủ **3 ảnh** (`v4` Before -> `espota SUCCESS` -> `v5` After).
-  - Option B: ảnh CoreIOT OTA (`fw_state = UPDATED`, `current_fw_version = T14-OTA-PWM-v5`) + `/api/status`.
-- [ ] **Video demo End-to-End (5–10 phút):** Quay một video liền mạch theo thứ tự:
-  1. Giới thiệu phần cứng (YoloUNO, DHT20, LCD 16×2, quạt PWM D4–D3).
-  2. **T04:** Serial/API hiển thị `TinyML +5m` (`pred_temperature_5m`, `pred_humidity_5m`).
-  3. **T07:** Truy cập Web UI trực tiếp trên YoloUNO, chuyển `MANUAL`, chỉnh PWM quạt và quay thực tế quạt + LCD đổi theo.
-  4. **T08 & T10:** Mở terminal `gateway.py` và Gateway UI `127.0.0.1:8000` (`ONLINE` + `CONNECTED`), test điều khiển và xem Gateway Events.
-  5. **T11, T12, T13:** Mở CoreIOT Dashboard (telemetry + RPC chỉnh quạt), RuleChain (`>30` / `<=29` tạo Alarm), Notification Center Inbox (`High Temperature - Smart Room`).
-  6. **T14:** Demo OTA (`espota` hoặc CoreIOT Platform OTA) từ `v4` lên `v5` thành công và kiểm tra `/api/status` sau reboot.
+4. **Xác nhận cập nhật:**
+   - Trong vòng ~30 giây, YoloUNO nhận shared attributes mới, tự tắt quạt an toàn, tải và kiểm tra checksum firmware, gửi trạng thái `DOWNLOADING -> DOWNLOADED -> VERIFIED -> UPDATING` qua HTTP telemetry, reboot và xác nhận `UPDATED`.
+   - Kiểm tra `http://<YOLOUNO_STA_IP>/api/status` trả về `"firmware_version": "T14-OTA-PWM-v5"`, `"ota_state": "UPDATED"` và `"sensor_ok": true`.
 
 ---
 

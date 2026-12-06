@@ -43,7 +43,7 @@ TinyML_Training/data/
 Thumbs.db
 Desktop.ini
 
-# Agent artifacts, plans, and scratch directories
+# Editor and local tooling scratch directories
 .gemini/
 .agent/
 .claude/
