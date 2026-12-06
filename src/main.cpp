@@ -127,12 +127,13 @@ void updateLCD();
 void sendTelemetry();
 
 const char INDEX_HTML[] PROGMEM = R"HTML(
-<!doctype html><html lang="vi"><head><meta charset="utf-8">
+<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Smart Room | YoloUNO TinyML</title>
 <style>
 *{box-sizing:border-box}body{font-family:system-ui,Arial,sans-serif;background:#f3f6fb;color:#172334;margin:0}
 main{max-width:720px;margin:28px auto;padding:16px}h1,.sub{text-align:center}.sub,.label{color:#64748b}
+.topbar{display:flex;justify-content:flex-end}.lang-btn{background:#e2e8f0;color:#1e293b;padding:5px 11px;font-size:12px;font-weight:700;border-radius:999px;margin:0}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.card{background:white;padding:20px;border-radius:14px;box-shadow:0 3px 12px #00000012;margin-bottom:14px}
 .label{font-size:14px}.value{font-size:30px;font-weight:750;margin-top:7px}.center{text-align:center}
 .state{font-size:26px;font-weight:700;margin:10px}.on{color:#15803d}.off{color:#64748b}
@@ -140,48 +141,61 @@ button{border:0;color:white;background:#2563eb;border-radius:9px;padding:12px 18
 .secondary{background:#475569}.turnon{background:#15803d}.turnoff{background:#dc2626}button:disabled{opacity:.4;cursor:not-allowed}
 #message{font-size:13px;text-align:center;color:#64748b}@media(max-width:430px){.grid{grid-template-columns:1fr}}
 </style></head><body><main>
+<div class="topbar"><button id="langBtn" class="lang-btn" type="button" onclick="toggleLang()">VI</button></div>
 <h1>Smart Room</h1><p class="sub">YoloUNO ESP32-S3 | DHT20 | LCD | Fan | TinyML</p>
-<section class="grid"><div class="card"><div class="label">Temperature</div><div id="temp" class="value">-- °C</div></div>
-<div class="card"><div class="label">Humidity</div><div id="hum" class="value">-- %</div></div></section>
-<section class="grid"><div class="card"><div class="label">AI forecast T +5 min</div><div id="pt" class="value">Waiting...</div></div>
-<div class="card"><div class="label">AI forecast H +5 min</div><div id="ph" class="value">Waiting...</div></div></section>
-<section class="card center"><div class="label">Fan</div><div id="fan" class="state off">OFF</div>
-<p>Mode: <strong id="mode">AUTO</strong></p>
+<section class="grid"><div class="card"><div id="lTemp" class="label">Temperature</div><div id="temp" class="value">-- °C</div></div>
+<div class="card"><div id="lHum" class="label">Humidity</div><div id="hum" class="value">-- %</div></div></section>
+<section class="grid"><div class="card"><div id="lPt" class="label">AI forecast T +5 min</div><div id="pt" class="value">Waiting...</div></div>
+<div class="card"><div id="lPh" class="label">AI forecast H +5 min</div><div id="ph" class="value">Waiting...</div></div></section>
+<section class="card center"><div id="lFan" class="label">Fan</div><div id="fan" class="state off">OFF</div>
+<p><span id="lMode">Mode</span>: <strong id="mode">AUTO</strong></p>
 <button onclick="setMode('auto')">AUTO</button><button class="secondary" onclick="setMode('manual')">MANUAL</button><div>
 <button id="btnOn" class="turnon" onclick="setFan('on')" disabled>Turn ON</button>
 <button id="btnOff" class="turnoff" onclick="setFan('off')" disabled>Turn OFF</button></div>
-<div style="margin:14px auto;max-width:400px"><label for="fanSpeed">PWM speed: <strong id="fanSpeedValue">0%</strong></label>
+<div style="margin:14px auto;max-width:400px"><label for="fanSpeed"><span id="lPwm">PWM speed</span>: <strong id="fanSpeedValue">0%</strong></label>
 <input id="fanSpeed" type="range" min="0" max="100" step="10" value="0" style="width:100%" disabled
  oninput="document.getElementById('fanSpeedValue').textContent=this.value+'%'"
  onchange="setSpeed(this.value)"></div>
-<p class="label">AUTO: &lt;28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.</p></section>
-<section class="card center">Sensor: <strong id="sensor">Checking...</strong> | Firmware: <strong id="fw">--</strong> | OTA: <strong id="ota">--</strong></section><p id="message">Connecting...</p>
+<p id="lAuto" class="label">AUTO: &lt;28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.</p></section>
+<section class="card center"><span id="lSensor">Sensor</span>: <strong id="sensor">Checking...</strong> | Firmware: <strong id="fw">--</strong> | OTA: <strong id="ota">--</strong></section><p id="message">Connecting...</p>
 <script>
-let commandBusy=false,polling=false,revision=0;
-function renderStatus(d){
+const T={
+ en:{btn:'VI',temp:'Temperature',hum:'Humidity',pt:'AI forecast T +5 min',ph:'AI forecast H +5 min',fan:'Fan',mode:'Mode',on:'Turn ON',off:'Turn OFF',pwm:'PWM speed',auto:'AUTO: <28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.',sensor:'Sensor',ok:'Connected',err:'Read error',wait:'Waiting...',conn:'Connecting...',ready:'Connected to YoloUNO',send:'Sending command...',cfail:'Connection failed: ',kfail:'Command failed: '},
+ vi:{btn:'EN',temp:'Nhiệt độ',hum:'Độ ẩm',pt:'Dự báo AI T +5 phút',ph:'Dự báo AI H +5 phút',fan:'Quạt',mode:'Chế độ',on:'Bật quạt',off:'Tắt quạt',pwm:'Tốc độ PWM',auto:'AUTO: <28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.',sensor:'Cảm biến',ok:'Đã kết nối',err:'Lỗi đọc',wait:'Đang chờ...',conn:'Đang kết nối...',ready:'Đã kết nối YoloUNO',send:'Đang gửi lệnh...',cfail:'Lỗi kết nối: ',kfail:'Lệnh thất bại: '}
+};
+let lang=(localStorage.getItem('smartroom_lang')==='vi')?'vi':'en',lastData=null,commandBusy=false,polling=false,revision=0;
+function applyLang(){const t=T[lang];document.documentElement.lang=lang;
+ document.getElementById('langBtn').textContent=t.btn;document.getElementById('lTemp').textContent=t.temp;document.getElementById('lHum').textContent=t.hum;
+ document.getElementById('lPt').textContent=t.pt;document.getElementById('lPh').textContent=t.ph;document.getElementById('lFan').textContent=t.fan;
+ document.getElementById('lMode').textContent=t.mode;document.getElementById('btnOn').textContent=t.on;document.getElementById('btnOff').textContent=t.off;
+ document.getElementById('lPwm').textContent=t.pwm;document.getElementById('lAuto').textContent=t.auto;document.getElementById('lSensor').textContent=t.sensor;
+ if(!lastData){document.getElementById('pt').textContent=t.wait;document.getElementById('ph').textContent=t.wait;document.getElementById('message').textContent=t.conn;}
+ else renderStatus(lastData);}
+function toggleLang(){lang=lang==='en'?'vi':'en';localStorage.setItem('smartroom_lang',lang);applyLang();}
+function renderStatus(d){lastData=d;const t=T[lang];
 document.getElementById('temp').textContent=d.temperature===null?'-- °C':d.temperature.toFixed(2)+' °C';
 document.getElementById('hum').textContent=d.humidity===null?'-- %':d.humidity.toFixed(2)+' %';
-document.getElementById('pt').textContent=d.pred_temperature_5m===null?'Waiting...':d.pred_temperature_5m.toFixed(2)+' °C';
-document.getElementById('ph').textContent=d.pred_humidity_5m===null?'Waiting...':d.pred_humidity_5m.toFixed(2)+' %';
+document.getElementById('pt').textContent=d.pred_temperature_5m===null?t.wait:d.pred_temperature_5m.toFixed(2)+' °C';
+document.getElementById('ph').textContent=d.pred_humidity_5m===null?t.wait:d.pred_humidity_5m.toFixed(2)+' %';
 const f=document.getElementById('fan');f.textContent=d.fan?'ON':'OFF';f.className='state '+(d.fan?'on':'off');
 const slider=document.getElementById('fanSpeed');slider.value=d.fan_speed;slider.disabled=d.mode!=='manual'||commandBusy;
 document.getElementById('fanSpeedValue').textContent=d.fan_speed+'%';
-document.getElementById('mode').textContent=d.mode.toUpperCase();document.getElementById('sensor').textContent=d.sensor_ok?'Connected':'Read error';
+document.getElementById('mode').textContent=d.mode.toUpperCase();document.getElementById('sensor').textContent=d.sensor_ok?t.ok:t.err;
 document.getElementById('fw').textContent=d.firmware_version||'--';
 document.getElementById('ota').textContent=d.ota_state||'--';
 document.getElementById('btnOn').disabled=d.mode!=='manual'||commandBusy;
 document.getElementById('btnOff').disabled=d.mode!=='manual'||commandBusy;
-document.getElementById('message').textContent='Connected to YoloUNO';}
+document.getElementById('message').textContent=t.ready;}
 async function refresh(){if(commandBusy||polling)return;polling=true;const rev=revision;try{
 const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);
 const d=await r.json();if(!commandBusy&&rev===revision)renderStatus(d);
-}catch(e){if(!commandBusy)document.getElementById('message').textContent='Connection failed: '+e.message;}finally{polling=false;}}
-async function command(path){if(commandBusy)return;commandBusy=true;revision++;document.getElementById('message').textContent='Sending command...';try{
+}catch(e){if(!commandBusy)document.getElementById('message').textContent=T[lang].cfail+e.message;}finally{polling=false;}}
+async function command(path){if(commandBusy)return;commandBusy=true;revision++;document.getElementById('message').textContent=T[lang].send;try{
 const r=await fetch(path,{method:'POST',cache:'no-store'});if(!r.ok)throw Error(await r.text());const d=await r.json();commandBusy=false;renderStatus(d);
-}catch(e){commandBusy=false;document.getElementById('message').textContent='Command failed: '+e.message;refresh();}}
+}catch(e){commandBusy=false;document.getElementById('message').textContent=T[lang].kfail+e.message;refresh();}}
 function setMode(v){command('/api/mode?value='+v)}function setFan(v){command('/api/fan?state='+v)}
 function setSpeed(v){command('/api/fan-speed?value='+encodeURIComponent(v))}
-refresh();setInterval(refresh,2000);
+applyLang();refresh();setInterval(refresh,2000);
 </script></main></body></html>
 )HTML";
 
