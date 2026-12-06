@@ -12,6 +12,35 @@
 #include <string.h>
 #include "model_t04.h"
 
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+
+#ifndef SECRET_AP_SSID
+#define SECRET_AP_SSID "SmartRoom-YoloUNO"
+#endif
+#ifndef SECRET_AP_PASSWORD
+#define SECRET_AP_PASSWORD "CHANGE_ME_AP_PASSWORD"
+#endif
+#ifndef SECRET_WIFI_SSID
+#define SECRET_WIFI_SSID "CHANGE_ME_WIFI_SSID"
+#endif
+#ifndef SECRET_WIFI_PASSWORD
+#define SECRET_WIFI_PASSWORD "CHANGE_ME_WIFI_PASSWORD"
+#endif
+#ifndef SECRET_MQTT_TOKEN
+#define SECRET_MQTT_TOKEN "CHANGE_ME_MQTT_TOKEN"
+#endif
+#ifndef SECRET_OTA_PASSWORD
+#define SECRET_OTA_PASSWORD "CHANGE_ME_OTA_PASSWORD"
+#endif
+#ifndef SECRET_COREIOT_HOST
+#define SECRET_COREIOT_HOST "app.coreiot.io"
+#endif
+#ifndef SECRET_COREIOT_HTTP_URL
+#define SECRET_COREIOT_HTTP_URL "http://app.coreiot.io"
+#endif
+
 // Use the same physical pinout and libraries as the previously working project.
 constexpr uint8_t I2C_SDA = 11, I2C_SCL = 12, FAN_PIN = 6, LCD_ADDRESS = 0x21;
 // PWM validated on the OhStem mini-fan module at GPIO 6.
@@ -24,18 +53,18 @@ constexpr uint32_t TELEMETRY_INTERVAL_MS = 5000;
 constexpr uint32_t WIFI_RETRY_MS = 10000, MQTT_RETRY_MS = 5000;
 constexpr uint32_t ML_MINUTE_MS = 60000;
 
-const char* AP_SSID = "SmartRoom-YoloUNO";
-const char* AP_PASSWORD = "smartroom123";
-// Enter your own credentials locally. Never publish them in screenshots/repositories.
-const char* WIFI_SSID = "Cafe";
-const char* WIFI_PASSWORD = "hieu2005";
-const char* MQTT_TOKEN = "hieule27";
-// Set a unique password locally and use the same password in PlatformIO OTA upload_flags.
-const char* OTA_PASSWORD = "smartroom123";
+const char* AP_SSID = SECRET_AP_SSID;
+const char* AP_PASSWORD = SECRET_AP_PASSWORD;
+// Configure real credentials in include/secrets.h (copied from include/secrets.example.h).
+const char* WIFI_SSID = SECRET_WIFI_SSID;
+const char* WIFI_PASSWORD = SECRET_WIFI_PASSWORD;
+const char* MQTT_TOKEN = SECRET_MQTT_TOKEN;
+// Must match --auth in platformio_override.ini (or platformio.ini).
+const char* OTA_PASSWORD = SECRET_OTA_PASSWORD;
 const char* OTA_HOSTNAME = "smartroom-yolouno";
 const char* FIRMWARE_VERSION = "T14-OTA-PWM-v4";
 constexpr uint16_t OTA_PORT = 3232;
-const char* MQTT_HOST = "app.coreiot.io";
+const char* MQTT_HOST = SECRET_COREIOT_HOST;
 // T08: Gateway is the sole CoreIOT telemetry/RPC path in this firmware.
 // The device still supports local Web Server, TinyML and ArduinoOTA.
 constexpr bool DIRECT_COREIOT_ENABLED = false;
@@ -58,7 +87,15 @@ uint8_t manualFanSpeed = 60; // Remember the user's preferred manual speed.
 uint8_t autoFanStep = 0;
 bool otaStarted = false;
 bool otaPasswordWarningPrinted = false;
+bool wifiWarningPrinted = false;
+bool mqttTokenWarningPrinted = false;
 uint32_t lastReadMs = 0, lastTelemetryMs = 0;
+
+bool isPlaceholderSecret(const char* value) {
+  return !value || value[0] == '\0' ||
+         strncmp(value, "CHANGE_ME_", 10) == 0 ||
+         strncmp(value, "REPLACE_", 8) == 0;
+}
 uint32_t lastWiFiRetryMs = 0, lastMQTTRetryMs = 0;
 char previousLCD[2][17] = {{0},{0}};
 
@@ -387,16 +424,32 @@ void handleFanSpeed() {
 
 void startWiFi() {
   WiFi.mode(WIFI_AP_STA);
-  if (WiFi.softAP(AP_SSID,AP_PASSWORD)) {
-    Serial.printf("Local WiFi SSID: %s\n",AP_SSID);
+  if (isPlaceholderSecret(AP_PASSWORD) || strlen(AP_PASSWORD) < 8) {
+    Serial.println("[WiFi AP] Using open SoftAP (set >=8 char SECRET_AP_PASSWORD in include/secrets.h to secure)");
+    if (WiFi.softAP(AP_SSID)) {
+      Serial.printf("Local WiFi SSID: %s\n", AP_SSID);
+      Serial.print("Web Server IP: ");
+      Serial.println(WiFi.softAPIP());
+    } else Serial.println("WiFi AP failed!");
+  } else if (WiFi.softAP(AP_SSID, AP_PASSWORD)) {
+    Serial.printf("Local WiFi SSID: %s\n", AP_SSID);
     Serial.print("Web Server IP: ");
     Serial.println(WiFi.softAPIP());
   } else Serial.println("WiFi AP failed!");
-  WiFi.begin(WIFI_SSID,WIFI_PASSWORD);
+
+  if (isPlaceholderSecret(WIFI_SSID)) {
+    if (!wifiWarningPrinted) {
+      Serial.println("[WiFi] STA disabled: copy include/secrets.example.h to include/secrets.h and set SECRET_WIFI_SSID");
+      wifiWarningPrinted = true;
+    }
+    return;
+  }
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.println("Connecting to Internet WiFi...");
 }
 
 void maintainWiFi() {
+  if (isPlaceholderSecret(WIFI_SSID)) return;
   if (WiFi.status()==WL_CONNECTED) return;
   uint32_t now=millis();
   if (now-lastWiFiRetryMs >= WIFI_RETRY_MS) {
@@ -406,13 +459,13 @@ void maintainWiFi() {
 }
 
 // ArduinoOTA listens only on the Internet/LAN (STA) connection.
-// Do not activate with the example password.
+// Do not activate with a placeholder or short password.
 void maintainOTA() {
   if (WiFi.status() != WL_CONNECTED) return;
   if (!otaStarted) {
-    if (strcmp(OTA_PASSWORD, "CHANGE_ME_OTA_PASSWORD") == 0 || strlen(OTA_PASSWORD) < 8) {
+    if (isPlaceholderSecret(OTA_PASSWORD) || strlen(OTA_PASSWORD) < 8) {
       if (!otaPasswordWarningPrinted) {
-        Serial.println("[OTA] Disabled: set a unique OTA_PASSWORD (at least 8 characters)");
+        Serial.println("[OTA] Disabled: set a unique SECRET_OTA_PASSWORD (at least 8 characters) in include/secrets.h");
         otaPasswordWarningPrinted = true;
       }
       return;
@@ -447,6 +500,13 @@ void maintainOTA() {
 
 void maintainMQTT() {
   if (!DIRECT_COREIOT_ENABLED) return;
+  if (isPlaceholderSecret(MQTT_TOKEN)) {
+    if (!mqttTokenWarningPrinted) {
+      Serial.println("[MQTT] Disabled: set SECRET_MQTT_TOKEN in include/secrets.h");
+      mqttTokenWarningPrinted = true;
+    }
+    return;
+  }
   if (WiFi.status()!=WL_CONNECTED) return;
   if (mqtt.connected()) { mqtt.loop(); return; }
   uint32_t now=millis();
