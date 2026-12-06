@@ -11,6 +11,7 @@
 #include <math.h>
 #include <string.h>
 #include "model_t04.h"
+#include "coreiot_ota.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -41,6 +42,19 @@
 #define SECRET_COREIOT_HTTP_URL "http://app.coreiot.io"
 #endif
 
+#ifndef FIRMWARE_TITLE
+#define FIRMWARE_TITLE "SmartRoom-YoloUNO"
+#endif
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION "T14-OTA-PWM-v4"
+#endif
+#ifndef COREIOT_OTA_ENABLED
+#define COREIOT_OTA_ENABLED 0
+#endif
+#ifndef COREIOT_OTA_POLL_MS
+#define COREIOT_OTA_POLL_MS 30000
+#endif
+
 // Use the same physical pinout and libraries as the previously working project.
 constexpr uint8_t I2C_SDA = 11, I2C_SCL = 12, FAN_PIN = 6, LCD_ADDRESS = 0x21;
 // PWM validated on the OhStem mini-fan module at GPIO 6.
@@ -62,7 +76,6 @@ const char* MQTT_TOKEN = SECRET_MQTT_TOKEN;
 // Must match --auth in platformio_override.ini (or platformio.ini).
 const char* OTA_PASSWORD = SECRET_OTA_PASSWORD;
 const char* OTA_HOSTNAME = "smartroom-yolouno";
-const char* FIRMWARE_VERSION = "T14-OTA-PWM-v4";
 constexpr uint16_t OTA_PORT = 3232;
 const char* MQTT_HOST = SECRET_COREIOT_HOST;
 // T08: Gateway is the sole CoreIOT telemetry/RPC path in this firmware.
@@ -86,6 +99,7 @@ uint8_t fanSpeed = 0;
 uint8_t manualFanSpeed = 60; // Remember the user's preferred manual speed.
 uint8_t autoFanStep = 0;
 bool otaStarted = false;
+bool localOtaInProgress = false;
 bool otaPasswordWarningPrinted = false;
 bool wifiWarningPrinted = false;
 bool mqttTokenWarningPrinted = false;
@@ -141,7 +155,7 @@ button{border:0;color:white;background:#2563eb;border-radius:9px;padding:12px 18
  oninput="document.getElementById('fanSpeedValue').textContent=this.value+'%'"
  onchange="setSpeed(this.value)"></div>
 <p class="label">AUTO: &lt;28°C 0%, 28–30°C 40%, 30–32°C 60%, 32–35°C 80%, ≥35°C 100%.</p></section>
-<section class="card center">Sensor: <strong id="sensor">Checking...</strong></section><p id="message">Connecting...</p>
+<section class="card center">Sensor: <strong id="sensor">Checking...</strong> | Firmware: <strong id="fw">--</strong> | OTA: <strong id="ota">--</strong></section><p id="message">Connecting...</p>
 <script>
 let commandBusy=false,polling=false,revision=0;
 function renderStatus(d){
@@ -153,6 +167,8 @@ const f=document.getElementById('fan');f.textContent=d.fan?'ON':'OFF';f.classNam
 const slider=document.getElementById('fanSpeed');slider.value=d.fan_speed;slider.disabled=d.mode!=='manual'||commandBusy;
 document.getElementById('fanSpeedValue').textContent=d.fan_speed+'%';
 document.getElementById('mode').textContent=d.mode.toUpperCase();document.getElementById('sensor').textContent=d.sensor_ok?'Connected':'Read error';
+document.getElementById('fw').textContent=d.firmware_version||'--';
+document.getElementById('ota').textContent=d.ota_state||'--';
 document.getElementById('btnOn').disabled=d.mode!=='manual'||commandBusy;
 document.getElementById('btnOff').disabled=d.mode!=='manual'||commandBusy;
 document.getElementById('message').textContent='Connected to YoloUNO';}
@@ -364,7 +380,7 @@ void onMqttMessage(char* topic,byte* payload,unsigned int length) {
 }
 
 void sendStatus() {
-  StaticJsonDocument<384> doc;
+  StaticJsonDocument<768> doc;
   if (sensorOK) { doc["temperature"]=temperature; doc["humidity"]=humidity; }
   else { doc["temperature"]=nullptr; doc["humidity"]=nullptr; }
   if (predictionOK) {
@@ -378,7 +394,16 @@ void sendStatus() {
   doc["fan_speed"]=fanSpeed;
   doc["mode"]=autoMode?"auto":"manual";
   doc["sensor_ok"]=sensorOK;
+  doc["firmware_title"]=FIRMWARE_TITLE;
   doc["firmware_version"]=FIRMWARE_VERSION;
+  doc["local_ota_ready"]=otaStarted;
+  doc["coreiot_ota_enabled"]=CoreIotOta::isEnabled();
+  doc["ota_state"]=CoreIotOta::isEnabled() ? CoreIotOta::state()
+                                          : (otaStarted ? "LOCAL_READY" : "LOCAL_WAITING");
+  if (CoreIotOta::targetVersion()[0] != '\0') doc["ota_target_version"]=CoreIotOta::targetVersion();
+  else doc["ota_target_version"]=nullptr;
+  if (CoreIotOta::error()[0] != '\0') doc["ota_error"]=CoreIotOta::error();
+  else doc["ota_error"]=nullptr;
   String json;
   serializeJson(doc,json);
   server.sendHeader("Cache-Control","no-store");
@@ -461,6 +486,7 @@ void maintainWiFi() {
 // ArduinoOTA listens only on the Internet/LAN (STA) connection.
 // Do not activate with a placeholder or short password.
 void maintainOTA() {
+  if (CoreIotOta::isBusy()) return;
   if (WiFi.status() != WL_CONNECTED) return;
   if (!otaStarted) {
     if (isPlaceholderSecret(OTA_PASSWORD) || strlen(OTA_PASSWORD) < 8) {
@@ -474,10 +500,14 @@ void maintainOTA() {
     ArduinoOTA.setPort(OTA_PORT);
     ArduinoOTA.setPassword(OTA_PASSWORD);
     ArduinoOTA.onStart([]() {
+      localOtaInProgress = true;
       setFan(false); // Leave the fan in a safe known state during firmware upload.
       Serial.println("[OTA] Upload started; fan OFF");
     });
-    ArduinoOTA.onEnd([]() { Serial.println("\n[OTA] Upload complete; restarting"); });
+    ArduinoOTA.onEnd([]() {
+      localOtaInProgress = false;
+      Serial.println("\n[OTA] Upload complete; restarting");
+    });
     ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
       if (total == 0) return;
       static int previousPercent = -10;
@@ -488,6 +518,7 @@ void maintainOTA() {
       }
     });
     ArduinoOTA.onError([](ota_error_t error) {
+      localOtaInProgress = false;
       Serial.printf("[OTA] Error %u\n", (unsigned int)error);
     });
     ArduinoOTA.begin();
@@ -524,7 +555,8 @@ void maintainMQTT() {
 void setup() {
   Serial.begin(115200);
   delay(2000);
-  Serial.printf("=== SMART ROOM: TinyML + CoreIOT + OTA | %s ===\n", FIRMWARE_VERSION);
+  Serial.printf("=== SMART ROOM: TinyML + CoreIOT + OTA | %s (%s) ===\n",
+                FIRMWARE_VERSION, FIRMWARE_TITLE);
   if (!ledcAttach(FAN_PIN, FAN_PWM_HZ, FAN_PWM_BITS)) {
     Serial.println("ERROR: FAN PWM initialization failed");
   }
@@ -552,12 +584,32 @@ void setup() {
   readSensor();
   lastReadMs=millis();
   lastTelemetryMs=millis();
+  CoreIotOta::begin({
+    SECRET_COREIOT_HTTP_URL,
+    MQTT_TOKEN,
+    FIRMWARE_TITLE,
+    FIRMWARE_VERSION,
+    COREIOT_OTA_POLL_MS,
+    [](const char* targetVersion) {
+      setFan(false);
+      lcdLine(0, "CoreIOT OTA");
+      lcdLine(1, targetVersion ? targetVersion : "Downloading...");
+      Serial.printf("[CoreIOT OTA] Fan OFF for update -> %s\n",
+                    targetVersion ? targetVersion : "");
+    },
+    [](const char* reason) {
+      Serial.printf("[CoreIOT OTA] Resuming normal loop after failure: %s\n",
+                    reason ? reason : "unknown");
+      updateLCD();
+    }
+  });
   Serial.println("System ready. TinyML needs 6 full minutes of data.");
 }
 
 void loop() {
   server.handleClient();
   maintainOTA();
+  CoreIotOta::loop(WiFi.status() == WL_CONNECTED, localOtaInProgress);
   uint32_t now=millis();
   maintainMlSampling(now); // Close the minute BEFORE the next sensor read.
   if (now-lastReadMs>=SENSOR_INTERVAL_MS) {
